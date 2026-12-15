@@ -3,8 +3,8 @@ package process
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
-	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -48,7 +48,7 @@ func TestProcessGroup(t *testing.T) {
 	defer child.Signal(syscall.SIGKILL)
 	deadline := time.After(3 * time.Second)
 	for {
-		if b, _ := os.ReadFile(filepath.Join(dir, "err")); string(b) == "ready\n" {
+		if b, _ := fs.ReadFile(os.DirFS(dir), "err"); string(b) == "ready\n" {
 			break
 		}
 		select {
@@ -66,7 +66,7 @@ func TestProcessGroup(t *testing.T) {
 	case <-deadline:
 		t.Fatal("group did not stop")
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "out")); string(b) != "hello\n" {
+	if b, _ := fs.ReadFile(os.DirFS(dir), "out"); string(b) != "hello\n" {
 		t.Fatal(string(b))
 	}
 	ctx, cancel := context.WithCancel(t.Context())

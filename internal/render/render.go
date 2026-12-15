@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"text/template"
 )
 
+// Directory maps matching source templates to a destination tree.
 type Directory struct {
 	Source      string
 	Destination string
@@ -26,6 +28,7 @@ type Directory struct {
 	Fatal       *bool
 }
 
+// Evaluate expands a Go template with the configured string and environment helpers.
 func Evaluate(value string) (string, error) {
 	if !strings.Contains(value, "{{") {
 		return value, nil
@@ -70,7 +73,7 @@ func Prepare(dirs []Directory, dryRun bool) (map[string]string, error) {
 
 func (d Directory) walk(dryRun bool, generated map[string]string) error {
 	if d.Source == "" || d.Destination == "" {
-		return fmt.Errorf("template source and destination are required")
+		return errors.New("template source and destination are required")
 	}
 	if d.Extension == "" {
 		d.Extension = ".template"
@@ -91,38 +94,58 @@ func (d Directory) walk(dryRun bool, generated map[string]string) error {
 		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), d.Extension) {
 			return nil
 		}
-		rel, err := filepath.Rel(d.Source, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(d.Destination, strings.TrimSuffix(rel, d.Extension))
-		if d.Overwrite != nil && !*d.Overwrite {
-			if _, ok := generated[target]; ok {
-				return nil
-			}
-			if _, statErr := os.Stat(target); statErr == nil {
-				return nil
-			} else if !os.IsNotExist(statErr) {
-				return statErr
-			}
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		value, err := Evaluate(string(data))
-		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
-		}
-		if !dryRun {
-			if err = os.MkdirAll(filepath.Dir(target), d.DirChmod); err != nil {
-				return err
-			}
-			if err = os.WriteFile(target, []byte(value), d.Chmod); err != nil {
-				return err
-			}
-		}
-		generated[target] = value
-		return nil
+		return d.renderFile(path, dryRun, generated)
 	})
+}
+
+func (d Directory) renderFile(path string, dryRun bool, generated map[string]string) error {
+	rel, err := filepath.Rel(d.Source, path)
+	if err != nil {
+		return err
+	}
+	output := strings.TrimSuffix(rel, d.Extension)
+	if !filepath.IsLocal(output) || filepath.Base(output) == "." || filepath.Base(output) == ".." {
+		return fmt.Errorf("invalid template output %q", output)
+	}
+	target := filepath.Join(d.Destination, output)
+	if d.Overwrite != nil && !*d.Overwrite {
+		if _, ok := generated[target]; ok {
+			return nil
+		}
+		if _, statErr := os.Stat(target); statErr == nil {
+			return nil
+		} else if !os.IsNotExist(statErr) {
+			return statErr
+		}
+	}
+	data, err := fs.ReadFile(os.DirFS(d.Source), rel)
+	if err != nil {
+		return err
+	}
+	value, err := Evaluate(string(data))
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if !dryRun {
+		if err = d.write(output, value); err != nil {
+			return err
+		}
+	}
+	generated[target] = value
+	return nil
+}
+
+func (d Directory) write(output, value string) error {
+	if err := os.MkdirAll(d.Destination, d.DirChmod); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(d.Destination)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err = root.MkdirAll(filepath.Dir(output), d.DirChmod); err != nil {
+		return err
+	}
+	return root.WriteFile(output, []byte(value), d.Chmod)
 }

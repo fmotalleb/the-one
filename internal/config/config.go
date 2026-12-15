@@ -2,6 +2,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -15,12 +16,14 @@ import (
 	"github.com/fmotalleb/the-one/internal/render"
 )
 
+// Service types determine readiness and restart behavior.
 const (
 	Normal    = "normal"
 	OneShot   = "one-shot"
 	MultiShot = "multi-shot"
 )
 
+// Config holds the merged document and its validated dependency order.
 type Config struct {
 	Version         int
 	Include         []string
@@ -33,11 +36,13 @@ type Config struct {
 	Order []string `yaml:"-"`
 }
 
+// API controls the optional HTTP listener.
 type API struct {
 	Enabled bool
 	Listen  string
 }
 
+// Contact groups the transports for one named alert destination.
 type Contact struct {
 	Webhook  string
 	Method   string
@@ -51,6 +56,7 @@ type Contact struct {
 	To       []string
 }
 
+// Service describes the command shared by its process instances.
 type Service struct {
 	Type        string
 	Command     []string
@@ -70,12 +76,14 @@ type Service struct {
 	Notify      []string
 }
 
+// Restart limits additional attempts and their Fibonacci delays.
 type Restart struct {
 	Count    *int
 	Delay    time.Duration
 	MaxDelay time.Duration `yaml:"max_delay"`
 }
 
+// Probe specifies how to establish startup readiness.
 type Probe struct {
 	Type          string
 	Address       string
@@ -88,11 +96,11 @@ type Probe struct {
 	Pattern       *regexp.Regexp `yaml:"-"`
 }
 
-func (s *Service) Active() bool { return s.Enabled == nil || *s.Enabled }
+func (s *Service) active() bool { return s.Enabled == nil || *s.Enabled }
 
 func (s *Service) defaults() error {
 	if len(s.Command) == 0 || s.Command[0] == "" {
-		return fmt.Errorf("command must contain an executable")
+		return errors.New("command must contain an executable")
 	}
 	if s.Type == "" {
 		s.Type = Normal
@@ -107,8 +115,15 @@ func (s *Service) defaults() error {
 		s.Instances = 1
 	}
 	if s.Instances < 1 || s.Timeout < 0 {
-		return fmt.Errorf("invalid instances or timeout")
+		return errors.New("invalid instances or timeout")
 	}
+	if err := s.restartDefaults(); err != nil {
+		return err
+	}
+	return s.validateSettings()
+}
+
+func (s *Service) restartDefaults() error {
 	r := &s.Restart
 	if r.Count == nil && s.Type != Normal {
 		count := 3
@@ -118,11 +133,16 @@ func (s *Service) defaults() error {
 		r.Delay = time.Second
 	}
 	if r.MaxDelay == 0 {
-		r.MaxDelay = 16 * time.Second
+		const defaultCap = 16 * time.Second
+		r.MaxDelay = defaultCap
 	}
 	if r.Count != nil && *r.Count < 0 || r.Delay < 0 || r.MaxDelay < r.Delay {
-		return fmt.Errorf("invalid restart settings")
+		return errors.New("invalid restart settings")
 	}
+	return nil
+}
+
+func (s *Service) validateSettings() error {
 	for k, v := range s.Env {
 		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, 0) {
 			return fmt.Errorf("invalid environment entry %q", k)
@@ -130,7 +150,7 @@ func (s *Service) defaults() error {
 	}
 	if s.HealthCheck != nil {
 		if s.Type != Normal {
-			return fmt.Errorf("health_check requires a normal service")
+			return errors.New("health_check requires a normal service")
 		}
 		return s.HealthCheck.validate()
 	}
@@ -142,18 +162,23 @@ func (p *Probe) validate() error {
 		p.Interval = time.Second
 	}
 	if p.Timeout == 0 {
-		p.Timeout = 30 * time.Second
+		const probeTimeout = 30 * time.Second
+		p.Timeout = probeTimeout
 	}
 	if p.Attempts == 0 {
 		p.Attempts = 30
 	}
 	if p.Attempts < 1 || p.Interval < 0 || p.Timeout < 0 {
-		return fmt.Errorf("invalid health_check timing")
+		return errors.New("invalid health_check timing")
 	}
+	return p.validateTarget()
+}
+
+func (p *Probe) validateTarget() error {
 	switch p.Type {
 	case "http":
 		if !httpAddress(p.Address) {
-			return fmt.Errorf("invalid HTTP health_check address")
+			return errors.New("invalid HTTP health_check address")
 		}
 	case "tcp":
 		if _, _, err := net.SplitHostPort(p.Address); err != nil {
@@ -161,7 +186,7 @@ func (p *Probe) validate() error {
 		}
 	case "cmd":
 		if len(p.Command) == 0 || p.Command[0] == "" {
-			return fmt.Errorf("health_check command required")
+			return errors.New("health_check command required")
 		}
 		if len(p.OKExitCodes) == 0 {
 			p.OKExitCodes = []int{0}
@@ -186,13 +211,14 @@ func httpAddress(addr string) bool {
 
 func (c *Config) build() error {
 	if c.Version != 1 {
-		return fmt.Errorf("expected version: 1")
+		return errors.New("expected version: 1")
 	}
 	if c.ShutdownTimeout == 0 {
-		c.ShutdownTimeout = 30 * time.Second
+		const shutdownTimeout = 30 * time.Second
+		c.ShutdownTimeout = shutdownTimeout
 	}
 	if c.ShutdownTimeout < 0 {
-		return fmt.Errorf("negative shutdown_timeout")
+		return errors.New("negative shutdown_timeout")
 	}
 	if c.API.Listen == "" {
 		c.API.Listen = "127.0.0.1:9700"
@@ -210,7 +236,7 @@ func (c *Config) build() error {
 		if name == "" || s == nil {
 			return fmt.Errorf("invalid service %q", name)
 		}
-		if !s.Active() {
+		if !s.active() {
 			continue
 		}
 		if err := s.defaults(); err != nil {
@@ -229,20 +255,20 @@ func (c *Config) build() error {
 
 func (c Contact) validate() error {
 	if c.Webhook == "" && c.Telegram == "" && c.SMTP == "" {
-		return fmt.Errorf("missing notification transport")
+		return errors.New("missing notification transport")
 	}
 	if c.Webhook != "" && !httpAddress(c.Webhook) {
-		return fmt.Errorf("invalid webhook")
+		return errors.New("invalid webhook")
 	}
 	if c.Telegram != "" && len(c.ChatIDs) == 0 {
-		return fmt.Errorf("missing chat_ids")
+		return errors.New("missing chat_ids")
 	}
 	if c.SMTP != "" {
 		if _, _, err := net.SplitHostPort(c.SMTP); err != nil {
 			return err
 		}
 		if c.From == "" || len(c.To) == 0 {
-			return fmt.Errorf("missing SMTP sender or recipients")
+			return errors.New("missing SMTP sender or recipients")
 		}
 	}
 	return nil
@@ -262,7 +288,7 @@ func (c *Config) graph(names []string) error {
 		s := c.Services[name]
 		visiting[name] = true
 		for _, parent := range s.Requires {
-			if p := c.Services[parent]; p == nil || !p.Active() {
+			if p := c.Services[parent]; p == nil || !p.active() {
 				return fmt.Errorf("%s requires missing or disabled service %q", name, parent)
 			}
 			if err := visit(parent); err != nil {
@@ -282,7 +308,7 @@ func (c *Config) graph(names []string) error {
 		}
 	}
 	if len(c.Order) == 0 {
-		return fmt.Errorf("no active services")
+		return errors.New("no active services")
 	}
 	active := len(c.Order)
 	for _, name := range names {
@@ -322,23 +348,17 @@ func (s *Service) environment(generated map[string]string) ([]string, error) {
 		}
 		content, ok := generated[file]
 		if !ok {
-			data, err := os.ReadFile(file)
+			data, err := os.ReadFile(filepath.Clean(file))
 			if err != nil {
 				return nil, err
 			}
 			content = string(data)
 		}
-		for i, line := range strings.Split(content, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			key, _, found := strings.Cut(line, "=")
-			if !found || key == "" || strings.ContainsAny(key, " \t") || strings.ContainsRune(line, 0) {
-				return nil, fmt.Errorf("%s:%d: expected KEY=value", file, i+1)
-			}
-			env = append(env, line)
+		entries, err := parseEnv(file, content)
+		if err != nil {
+			return nil, err
 		}
+		env = append(env, entries...)
 	}
 	for k, v := range s.Env {
 		env = append(env, k+"="+v)
@@ -354,4 +374,20 @@ func (s *Service) environment(generated map[string]string) ([]string, error) {
 		}
 	}
 	return result, nil
+}
+
+func parseEnv(file, content string) ([]string, error) {
+	var env []string
+	for i, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, _, found := strings.Cut(line, "=")
+		if !found || key == "" || strings.ContainsAny(key, " \t") || strings.ContainsRune(line, 0) {
+			return nil, fmt.Errorf("%s:%d: expected KEY=value", file, i+1)
+		}
+		env = append(env, line)
+	}
+	return env, nil
 }

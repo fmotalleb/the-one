@@ -1,18 +1,18 @@
 package supervisor
 
 import (
+	"context"
 	"log/slog"
-	"os"
 	"syscall"
 	"time"
 
 	"github.com/fmotalleb/the-one/internal/process"
 )
 
-func (m *Manager) shutdown(force <-chan os.Signal) {
-	deadline := time.NewTimer(m.cfg.ShutdownTimeout)
-	defer deadline.Stop()
-	tick := time.NewTicker(10 * time.Millisecond)
+func (m *Manager) shutdown(ctx context.Context) {
+	defer m.publish()
+	const pollInterval = 10 * time.Millisecond
+	tick := time.NewTicker(pollInterval)
 	defer tick.Stop()
 	order := m.cfg.Order
 	for i := len(order) - 1; i >= 0; i-- {
@@ -23,12 +23,12 @@ func (m *Manager) shutdown(force <-chan os.Signal) {
 				slot.child.Signal(syscall.SIGTERM)
 			}
 		}
+		if alive(s) {
+			m.publish()
+		}
 		for alive(s) {
 			select {
-			case <-force:
-				m.killAll()
-				return
-			case <-deadline.C:
+			case <-ctx.Done():
 				m.killAll()
 				return
 			case <-tick.C:
@@ -64,5 +64,12 @@ func (m *Manager) killAll() {
 	}
 	for _, child := range children {
 		<-child.Done
+	}
+	for _, s := range m.services {
+		for _, slot := range s.slots {
+			if slot.child != nil {
+				slot.state = Stopped
+			}
+		}
 	}
 }

@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -10,9 +11,14 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/fmotalleb/the-one/internal/api"
 	"github.com/fmotalleb/the-one/internal/config"
 	"github.com/fmotalleb/the-one/internal/supervisor"
 )
+
+const validateCommand = "validate"
+
+var version = "dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -24,7 +30,8 @@ func main() {
 func run(args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	signals := make(chan os.Signal, 2)
+	const signalBuffer = 2
+	signals := make(chan os.Signal, signalBuffer)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
 	go func() {
@@ -35,8 +42,9 @@ func run(args []string) error {
 			return
 		}
 	}()
-	validate := len(args) > 0 && args[0] == "validate"
-	if validate {
+	command := "run"
+	if len(args) > 0 && (args[0] == validateCommand || args[0] == "status") {
+		command = args[0]
 		args = args[1:]
 	}
 	flags := flag.NewFlagSet("the-one", flag.ContinueOnError)
@@ -44,8 +52,14 @@ func run(args []string) error {
 	flags.StringVar(&path, "c", "./config.yaml", "configuration path or URL")
 	flags.StringVar(&path, "config", "./config.yaml", "configuration path or URL")
 	verbose := flags.Bool("v", false, "enable debug logging")
+	flags.BoolVar(verbose, "verbose", false, "enable debug logging")
+	showVersion := flags.Bool("version", false, "print version")
+	flags.Usage = func() {
+		fmt.Fprintln(flags.Output(), "Usage: the-one [validate|status] [options]")
+		flags.PrintDefaults()
+	}
 	if err := flags.Parse(args); err != nil {
-		if err == flag.ErrHelp {
+		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
@@ -53,20 +67,41 @@ func run(args []string) error {
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
-	if *verbose {
-		slog.SetLogLoggerLevel(slog.LevelDebug)
+	if *showVersion {
+		fmt.Println(version)
+		return nil
 	}
+	if *verbose {
+		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	} else {
+		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	}
+	return execute(ctx, signals, command, path)
+}
+
+func execute(ctx context.Context, signals <-chan os.Signal, command, path string) error {
 	cfg, err := config.Load(ctx, path)
 	if err != nil {
 		return err
 	}
-	envs, err := cfg.Prepare(validate)
+	if command == "status" {
+		return api.Status(ctx, cfg, os.Stdout)
+	}
+	envs, err := cfg.Prepare(command == validateCommand)
 	if err != nil {
 		return err
 	}
-	if !validate {
-		return supervisor.New(cfg, envs).Run(ctx, signals)
+	if command == validateCommand {
+		fmt.Printf("valid configuration (%d active services)\n", len(cfg.Order))
+		return nil
 	}
-	fmt.Printf("valid configuration (%d active services)\n", len(cfg.Order))
-	return nil
+	manager := supervisor.New(cfg, envs)
+	if cfg.API.Enabled {
+		srv, err := api.Start(ctx, cfg.API.Listen, version, manager.Snapshot)
+		if err != nil {
+			return fmt.Errorf("start API: %w", err)
+		}
+		defer srv.Close()
+	}
+	return manager.Run(ctx, signals)
 }

@@ -86,7 +86,7 @@ func (m *Manager) commandProbe(ctx context.Context, s *service, p *config.Probe)
 	child, err := m.processes.Start(ctx, process.Spec{
 		Command: p.Command, Dir: s.cfg.WorkingDir, Env: s.env, Capture: writer, Stderr: os.DevNull,
 	})
-	writer.Close()
+	_ = writer.Close()
 	if err != nil {
 		return err
 	}

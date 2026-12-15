@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,6 +24,7 @@ type loader struct {
 	loaded   map[string]bool
 }
 
+// Load resolves includes, expands templates and validates the complete graph.
 func Load(ctx context.Context, path string) (*Config, error) {
 	l := loader{visiting: map[string]bool{}, loaded: map[string]bool{}}
 	l.cfg.Services = make(map[string]*Service)
@@ -74,6 +76,10 @@ func (l *loader) load(ctx context.Context, path string, root bool) error {
 			}
 		}
 	}
+	return l.merge(cfg, path)
+}
+
+func (l *loader) merge(cfg *Config, path string) error {
 	for name, s := range cfg.Services {
 		if _, ok := l.cfg.Services[name]; ok {
 			return fmt.Errorf("%s: duplicate service %q", path, name)
@@ -124,19 +130,20 @@ func resolve(parent, inc string) ([]string, error) {
 
 func openSource(ctx context.Context, path string) (io.ReadCloser, error) {
 	if !httpAddress(path) {
-		return os.Open(path)
+		return os.Open(filepath.Clean(path))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
-	client := http.Client{Timeout: 15 * time.Second}
+	const fetchTimeout = 15 * time.Second
+	client := http.Client{Timeout: fetchTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("HTTP %s", resp.Status)
 	}
 	return resp.Body, nil
@@ -153,8 +160,8 @@ func read(ctx context.Context, path string) (*Config, error) {
 	if err = dec.Decode(&doc); err != nil {
 		return nil, err
 	}
-	if err = dec.Decode(new(yaml.Node)); err != io.EOF {
-		return nil, fmt.Errorf("expected one YAML document")
+	if err = dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
+		return nil, errors.New("expected one YAML document")
 	}
 	if err = expand(&doc); err != nil {
 		return nil, err

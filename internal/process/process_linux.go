@@ -4,7 +4,6 @@ package process
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -24,6 +23,7 @@ type Spec struct {
 	Capture        *os.File
 }
 
+// Child tracks the group leader and its single exit result.
 type Child struct {
 	PID  int
 	Done <-chan struct{}
@@ -41,6 +41,7 @@ type Manager struct {
 	done     chan struct{}
 }
 
+// New starts the process-wide SIGCHLD loop.
 func New() *Manager {
 	m := &Manager{
 		children: make(map[int]*Child), sig: make(chan os.Signal, 1),
@@ -65,6 +66,7 @@ func (m *Manager) loop() {
 	}
 }
 
+// Close drains pending exits after all managed children have stopped.
 func (m *Manager) Close() {
 	signal.Stop(m.sig)
 	close(m.stop)
@@ -95,18 +97,20 @@ func (m *Manager) reap() {
 		delete(m.children, pid)
 		child.ExitCode = status.ExitStatus()
 		if status.Signaled() {
-			child.ExitCode = 128 + int(status.Signal())
+			const signalExitBase = 128
+			child.ExitCode = signalExitBase + int(status.Signal())
 		}
 		close(child.done)
 	}
 }
 
+// Start returns once the group leader is registered with the reaper.
 func (m *Manager) Start(ctx context.Context, s Spec) (*Child, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if len(s.Command) == 0 {
-		return nil, fmt.Errorf("empty command")
+		return nil, errors.New("empty command")
 	}
 	path := s.Command[0]
 	if !strings.ContainsRune(path, '/') {
@@ -164,7 +168,8 @@ func output(name, dir string, fallback *os.File) (*os.File, error) {
 	if !filepath.IsAbs(name) {
 		name = filepath.Join(dir, name)
 	}
-	return os.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	const outputMode = 0o600
+	return os.OpenFile(filepath.Clean(name), os.O_APPEND|os.O_CREATE|os.O_WRONLY, outputMode)
 }
 
 func closeOutput(f *os.File) {
@@ -173,6 +178,7 @@ func closeOutput(f *os.File) {
 	}
 }
 
+// Signal addresses the entire group, including descendants of an exited leader.
 func (c *Child) Signal(sig syscall.Signal) {
 	err := syscall.Kill(-c.PID, sig)
 	if err != nil && !errors.Is(err, syscall.ESRCH) {
@@ -180,6 +186,7 @@ func (c *Child) Signal(sig syscall.Signal) {
 	}
 }
 
+// GroupAlive reports whether any members remain in the process group.
 func (c *Child) GroupAlive() bool {
 	return !errors.Is(syscall.Kill(-c.PID, 0), syscall.ESRCH)
 }

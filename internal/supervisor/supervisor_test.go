@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -45,11 +46,12 @@ func start(t *testing.T, m *Manager) (context.CancelFunc, <-chan error) {
 }
 
 func read(dir, name string) string {
-	b, _ := os.ReadFile(filepath.Join(dir, name))
+	b, _ := fs.ReadFile(os.DirFS(dir), name)
 	return string(b)
 }
 
-func waitFor(t *testing.T, dir, name string, n int) {
+func waitFor(t *testing.T, dir string, n int) {
+	const name = "log"
 	t.Helper()
 	deadline := time.After(3 * time.Second)
 	for strings.Count(read(dir, name), "\n") < n {
@@ -80,7 +82,7 @@ func TestDiamond(t *testing.T) {
     command: [/bin/sh, -c, "echo leaf >> log"]
 `)
 	cancel, done := start(t, m)
-	waitFor(t, dir, "log", 5)
+	waitFor(t, dir, 5)
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -103,7 +105,7 @@ func TestRetryOnlyFailedShotInstance(t *testing.T) {
     command: [/bin/sh, -c, "echo done >> log"]
 `)
 	cancel, done := start(t, m)
-	waitFor(t, dir, "log", 6)
+	waitFor(t, dir, 6)
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -137,7 +139,7 @@ func TestRetryExhaustion(t *testing.T) {
 		if err := <-done; err == nil || !strings.Contains(err.Error(), "bad instance 0 exhausted 2 retries") {
 			t.Fatalf("failed policy: %v", err)
 		}
-		if read(dir, "broken") != "" || read(dir, "tries") != "try\ntry\ntry\n" {
+		if read(dir, "broken") != "" || read(dir, "tries") != strings.Repeat("try\n", 3) {
 			t.Fatal(read(dir, "tries"), read(dir, "broken"))
 		}
 	}
@@ -153,7 +155,7 @@ func TestMultiShotRecovery(t *testing.T) {
     command: [/bin/sh, -c, "echo start >> log; sleep .35; echo end >> log"]
 `)
 	cancel, done := start(t, m)
-	waitFor(t, dir, "log", 4)
+	waitFor(t, dir, 4)
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -181,7 +183,7 @@ func TestProbes(t *testing.T) {
     command: [/bin/sh, -c, "echo done > log"]
 `, srv.URL, srv.Listener.Addr()))
 	cancel, done := start(t, m)
-	waitFor(t, dir, "log", 1)
+	waitFor(t, dir, 1)
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -197,7 +199,7 @@ func TestCancellation(t *testing.T) {
     restart: {delay: 10s}
 `)
 	cancel, done := start(t, m)
-	waitFor(t, dir, "log", 2)
+	waitFor(t, dir, 2)
 	cancel()
 	select {
 	case err := <-done:
@@ -206,6 +208,35 @@ func TestCancellation(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("shutdown blocked")
+	}
+}
+
+func TestSlowNotificationDoesNotMaskFailure(t *testing.T) {
+	release := make(chan struct{})
+	called := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		called <- struct{}{}
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+	m, _ := setup(t, `  fail:
+    command: [/bin/sh, -c, "exit 4"]
+    restart: {count: 0}
+`)
+	m.cfg.Contacts["ops"] = config.Contact{Webhook: srv.URL}
+	m.cfg.Services["fail"].Notify = []string{"ops"}
+	_, done := start(t, m)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "exit code 4") {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("notification blocked exit")
+	}
+	if len(called) != 1 || m.Snapshot().Services["fail"].State != Failed {
+		t.Fatal("failure not reported")
 	}
 }
 

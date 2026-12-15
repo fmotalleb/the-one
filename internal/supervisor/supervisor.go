@@ -9,13 +9,16 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/fmotalleb/the-one/internal/config"
+	"github.com/fmotalleb/the-one/internal/notify"
 	"github.com/fmotalleb/the-one/internal/process"
 )
 
+// Service states exposed through the status API and metrics.
 const (
 	Waiting  = "waiting"
 	Starting = "starting"
@@ -63,14 +66,18 @@ type event struct {
 	err   error
 }
 
+// Manager owns one container's scheduling and shutdown lifecycle.
 type Manager struct {
 	cfg       *config.Config
 	services  map[string]*service
 	events    chan event
 	processes *process.Manager
 	workers   sync.WaitGroup
+	snapshot  atomic.Pointer[Snapshot]
+	failed    *service
 }
 
+// New builds the dependency index from validated configuration and resolved environments.
 func New(cfg *config.Config, envs map[string][]string) *Manager {
 	m := &Manager{cfg: cfg, services: make(map[string]*service), events: make(chan event)}
 	for _, name := range cfg.Order {
@@ -84,6 +91,7 @@ func New(cfg *config.Config, envs map[string][]string) *Manager {
 			}
 		}
 	}
+	m.publish()
 	return m
 }
 
@@ -94,7 +102,25 @@ func (m *Manager) Run(ctx context.Context, force <-chan os.Signal) error {
 	work, cancel := context.WithCancel(ctx)
 	err := m.loop(work)
 	cancel()
-	m.shutdown(force)
+	m.publish()
+	shutdown, stop := context.WithTimeout(context.Background(), m.cfg.ShutdownTimeout)
+	defer stop()
+	if m.failed != nil {
+		m.workers.Go(func() {
+			const alertTimeout = 5 * time.Second
+			alerts, finish := context.WithTimeout(shutdown, alertTimeout)
+			defer finish()
+			notify.Failure(alerts, m.cfg.Contacts, m.failed.cfg.Notify, m.failed.name, err)
+		})
+	}
+	go func() {
+		select {
+		case <-force:
+			stop()
+		case <-shutdown.Done():
+		}
+	}()
+	m.shutdown(shutdown)
 	m.workers.Wait()
 	if errors.Is(err, context.Canceled) {
 		return nil
@@ -112,6 +138,7 @@ func (m *Manager) loop(ctx context.Context) error {
 		}
 	}
 	for {
+		m.publish()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -250,6 +277,7 @@ func (m *Manager) restart(ctx context.Context, slot *instance, cause error) erro
 	if cause != nil {
 		if policy.Count != nil && slot.retries >= *policy.Count {
 			slot.state = Failed
+			m.failed = slot.svc
 			return fmt.Errorf("service %s instance %d exhausted %d retries: %w", slot.svc.name, slot.index, slot.retries, cause)
 		}
 		slot.retries++
