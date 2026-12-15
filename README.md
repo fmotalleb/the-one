@@ -1,153 +1,163 @@
-# Go Repository Template
+# the-one
 
-[![Keep a Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog-%23E05735)](CHANGELOG.md)
-[![Go Reference](https://pkg.go.dev/badge/github.com/golang-templates/seed.svg)](https://pkg.go.dev/github.com/golang-templates/seed)
-[![go.mod](https://img.shields.io/github/go-mod/go-version/golang-templates/seed)](go.mod)
-[![LICENSE](https://img.shields.io/github/license/golang-templates/seed)](LICENSE)
-[![Go Report Card](https://goreportcard.com/badge/github.com/golang-templates/seed)](https://goreportcard.com/report/github.com/golang-templates/seed)
-[![Codecov](https://codecov.io/gh/golang-templates/seed/branch/main/graph/badge.svg)](https://codecov.io/gh/golang-templates/seed)
+Run multiple services under a single Linux container entrypoint. The supervisor
+runs as PID 1, reaps adopted children and starts services as their dependencies
+become ready. If an instance exhausts its retries, the supervisor stops the
+container with exit code 1.
 
-⭐ `Star` this repository if you find it valuable and worth maintaining.
+## Try the example
 
-👁 `Watch` this repository to get notified about new releases, issues, etc.
+The [example image](examples/Dockerfile) copies the static binary into Nginx.
+A one-shot service creates the readiness file before the server starts.
 
-## Description
+```sh
+arch=$(go env GOARCH)
+CGO_ENABLED=0 GOOS=linux go build -o "dist/linux/$arch/the-one" .
+docker build -t the-one:local -f Dockerfile dist
+docker build -t the-one-example --build-arg INIT_IMAGE=the-one:local examples
+docker run --rm -d --name one-example -p 127.0.0.1:8080:80 the-one-example
+docker exec one-example /the-one status -c /config.yaml
+curl http://127.0.0.1:8080/ready
+docker stop one-example
+```
 
-This is a GitHub repository template for a Go application.
-You can use it:
+Use the [example configuration](examples/config.yaml) as a starting point.
+The release image at `ghcr.io/fmotalleb/the-one` contains the binary at
+`/the-one`. Supply the services, configuration and any CA certificates for
+HTTPS or SMTP in your application image. Set `STOPSIGNAL SIGTERM` and use
+the exec form of `ENTRYPOINT` so the supervisor receives container signals.
 
-- to create a new repository with automation and environment setup,
-- as reference when improving automation for an existing repository.
+## Commands
 
-It includes:
+```sh
+the-one validate -c ./config.yaml
+the-one -c ./config.yaml
+the-one status -c ./config.yaml
+```
 
-- continuous integration via [GitHub Actions](https://github.com/features/actions),
-- build automation via [Make](https://www.gnu.org/software/make),
-- dependency management using [Go Modules](https://github.com/golang/go/wiki/Modules),
-- code formatting using [gofumpt](https://github.com/mvdan/gofumpt),
-- linting with [golangci-lint](https://github.com/golangci/golangci-lint),
-  [misspell](https://github.com/client9/misspell),
-  and [markdownlint-cli](https://github.com/igorshubovych/markdownlint-cli),
-- unit testing with
-  [race detector](https://blog.golang.org/race-detector),
-  code coverage [HTML report](https://blog.golang.org/cover)
-  and [Codecov report](https://codecov.io/),
-- releasing using [GoReleaser](https://github.com/goreleaser/goreleaser),
-- dependencies scanning and updating thanks to [Renovate](https://github.com/renovatebot/renovate), configured via the [Renovate GitHub App](https://github.com/apps/renovate),
-- security code analysis using [CodeQL Action](https://docs.github.com/en/github/finding-security-vulnerabilities-and-errors-in-your-code/about-code-scanning),
-  and [govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck),
-- [Visual Studio Code](https://code.visualstudio.com) configuration with [Go](https://code.visualstudio.com/docs/languages/go) support.
+`-c` or `--config` defaults to `./config.yaml`. Use `-v` or `--verbose` for
+debug text logs. The default supervisor logs are JSON on stderr. Use
+`--version` to print the build version.
 
-## Usage
+`validate` checks the graph, templates and environment inputs in memory.
+`status` reads live state from the API and lists services as `unknown` if the
+API is disabled or unavailable.
 
-1. Sign up on [Codecov](https://codecov.io/) and configure
-   [Codecov GitHub Application](https://github.com/apps/codecov).
-2. Click the `Use this template` button (alt. clone or download this repository).
-3. Replace all occurrences of `golang-templates/seed` to `your_org/repo_name` in all files.
-4. Replace all occurrences of `seed` to `repo_name` in [Dockerfile](Dockerfile).
-5. Follow [these](https://docs.codecov.com/docs/adding-the-codecov-token#github-actions)
-   instructions to add the `CODECOV_TOKEN` as a GitHub Actions secret.
-6. Update the following files:
-   - [CHANGELOG.md](CHANGELOG.md)
-   - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
-   - [LICENSE](LICENSE)
-   - [README.md](README.md)
+## Configuration
 
-## Setup
+Use a single YAML document with `version: 1`. Define services by name. The
+loader rejects unknown settings, duplicate names, unavailable dependencies
+and cycles. A root file can include local globs and HTTP(S) documents.
+Include paths resolve relative to the declaring file or URL. Each document
+loads once. Only the root sets `api` and `shutdown_timeout`.
 
-Below you can find sample instructions on how to set up the development environment.
-Of course, you can use other tools like [GoLand](https://www.jetbrains.com/go/),
-[Vim](https://github.com/fatih/vim-go), [Emacs](https://github.com/dominikh/go-mode.el).
-However, take notice that the Visual Studio Go extension is
-[officially supported](https://blog.golang.org/vscode-go) by the Go team.
+```yaml
+version: 1
+include: ["services/*.yaml"]
+shutdown_timeout: 30s
+api:
+  enabled: true
+  listen: 127.0.0.1:9700
+templates:
+  - source: /app/templates
+    destination: /run/app
+    extension: .template
+    chmod: 0o600
+    dir_chmod: 0o750
+    overwrite: true
+    fatal: true
+contacts:
+  ops:
+    webhook: '{{ env "ALERT_URL" }}'
+services:
+  migrate:
+    type: one-shot
+    command: [/app/migrate]
+    timeout: 2m
+  worker:
+    requires: [migrate]
+    instances: 2
+    command: [/app/worker, --foreground]
+    working_dir: /app
+    inherit_env: false
+    env_files: [/run/app/worker.env]
+    env: {MODE: production}
+    stdout: stdout
+    stderr: stderr
+    restart: {count: 5, delay: 1s, max_delay: 16s}
+    health_check:
+      type: cmd
+      command: [/app/check-worker]
+      ok_exit_codes: [0]
+      output_matcher: ready
+      attempts: 10
+      interval: 1s
+      timeout: 15s
+    notify: [ops]
+```
 
-1. Install [Go](https://golang.org/doc/install).
-2. Install [Visual Studio Code](https://code.visualstudio.com/).
-3. Install [Go extension](https://code.visualstudio.com/docs/languages/go).
-4. Clone and open this repository.
-5. `F1` -> `Go: Install/Update Tools` -> (select all) -> OK.
+Commands run as argument arrays. To use shell expansion, specify the shell
+explicitly, for example `[/bin/sh, -c, "echo hello"]`. Use foreground
+processes. A bare executable name resolves through the supervisor's `PATH`.
+Instances inherit the supervisor's working directory by default. Relative
+environment files and output paths resolve from the service working directory.
+Environment precedence runs from optional parent variables through ordered
+`KEY=value` files to explicit `env` values. Output streams default to their
+matching container streams and also accept `stdout`, `stderr` or append-only
+file paths.
 
-## Build
+### Startup and recovery
 
-### Terminal
+- `enabled` defaults to true. A `lazy: true` service runs only when an active
+  service requires it directly or transitively.
+- `normal` is the default. One running instance with a successful startup
+  check makes the service ready. Without a probe, startup establishes readiness.
+  Each instance restarts independently, including after a clean exit.
+- `one-shot` (alias `single-shot`) completes after all instances exit 0.
+  Only failed instances retry. The optional `timeout` limits each shot attempt.
+- `multi-shot` runs initially like a one-shot and runs again when a direct
+  dependency completes another shot or regains readiness. Overlapping triggers
+  queue one additional run. All direct requirements must be ready for a run.
+- Startup probes support HTTP GET with a 2xx response, TCP connect and
+  command execution. Use `address` for HTTP and TCP. A command accepts exit
+  code 0 by default. An optional regular expression checks the first 64 KiB
+  of HTTP body or command stdout. Defaults are 30 attempts, a 1s interval
+  and a 30s overall timeout. Exhausting a probe fails the current run.
+- `restart.count` counts additional tries. Zero stops at the first failure.
+  The default is unlimited for normal services and three retries per shot.
+  Fibonacci delays start at 1s and cap at 16s. A clean normal exit resets
+  the failure count and waits the initial delay before restarting.
+- `SIGTERM` and `SIGINT` initiate shutdown in reverse dependency order.
+  A second signal or the shared deadline forces remaining process groups
+  to exit. An operator stop returns 0. The default grace period is 30s.
+  Configure the container runtime to allow enough time for that period.
+  A graph of successful shots stays available until shutdown.
 
-- `make` - execute the build pipeline.
-- `make help` - print help for the [Make targets](Makefile).
+### Templates and observability
 
-### Visual Studio Code
+Configuration strings and template files support Go template expressions,
+including `env`, `b64enc`, `b64dec`, `toJSON`, `fromJSON`, `toUpper`, `toLower`,
+`trim`, `join` and `replace`. Template directories preserve subdirectories and
+strip the matching suffix. Defaults are `.template`, file mode `0o644`, directory
+mode `0o755` and enabled, overwrite and fatal all true. Use `fatal: false`
+to log a rendering warning and continue.
 
-`F1` → `Tasks: Run Build Task (Ctrl+Shift+B or ⇧⌘B)` to execute the build pipeline.
+The optional API serves `GET /services` and `GET /metrics` on
+`127.0.0.1:9700` by default when enabled. The status response contains a
+`services` map with per-instance PIDs, states and retries, plus `count`.
+Prometheus exposes `the_one_service_state`, `the_one_service_count` and
+`the_one_engine_info`.
 
-## Release
+On terminal failure, `notify` selects named contacts. Webhooks receive
+JSON fields `subject`, `message` and `time` by POST with optional `method`
+and `headers` overrides. Telegram uses a `telegram` bot token and a list of
+numeric `chat_ids`. SMTP uses `smtp` (host and port), `from`, `to` (a list)
+and optional `username` and `password`. Delivery runs during shutdown for
+up to five seconds within the shared deadline.
 
-The release workflow is triggered each time a tag with `v` prefix is pushed.
+## Development
 
-_CAUTION_: Make sure to understand the consequences before you bump the major version.
-More info: [Go Wiki](https://github.com/golang/go/wiki/Modules#releasing-modules-v2-or-higher),
-[Go Blog](https://blog.golang.org/v2-go-modules).
-
-## Maintenance
-
-Notable files:
-
-- [.github/workflows](.github/workflows) - GitHub Actions workflows,
-- [renovate.json](renovate.json) - Renovate configuration,
-- [.vscode](.vscode) - Visual Studio Code configuration files,
-- [.golangci.yml](.golangci.yml) - golangci-lint configuration,
-- [.goreleaser.yml](.goreleaser.yml) - GoReleaser configuration,
-- [Dockerfile](Dockerfile) - Dockerfile used by GoReleaser to create a container image,
-- [Makefile](Makefile) - Make targets used for development, [CI build](.github/workflows) and [.vscode/tasks.json](.vscode/tasks.json),
-
-## FAQ
-
-### Why Visual Studio Code editor configuration
-
-Developers that use Visual Studio Code can take advantage of the editor configuration.
-While others do not have to care about it.
-Setting configs for each repo is unnecessary time consuming.
-VS Code is the most popular Go editor ([survey](https://blog.golang.org/survey2019-results))
-and it is officially [supported by the Go team](https://blog.golang.org/vscode-go).
-
-You can always remove the [.vscode](.vscode) directory if it really does not help you.
-
-### Why GitHub Actions, not any other CI server
-
-GitHub Actions is out-of-the-box if you are already using GitHub.
-[GitHub Actions for Go guide](https://github.com/mvdan/github-actions-golang) explains how to use it for Go.
-
-However, changing to any other CI server should be very simple,
-because this repository has build logic and tooling installation in [Makefile](Makefile).
-
-### How can I build on Windows
-
-Install [tdm-gcc](https://jmeubank.github.io/tdm-gcc/)
-and copy `C:\TDM-GCC-64\bin\mingw32-make.exe`
-to `C:\TDM-GCC-64\bin\make.exe`.
-Alternatively, you may install [mingw-w64](http://mingw-w64.org/doku.php)
-and copy `mingw32-make.exe` accordingly.
-
-Take a look at [this workaround](https://github.com/docker-archive/toolbox/issues/673#issuecomment-355275054),
-if you have problems using Docker in Git Bash.
-
-You can also use [WSL (Windows Subsystem for Linux)](https://docs.microsoft.com/en-us/windows/wsl/install-win10)
-or develop inside a [Remote Container](https://code.visualstudio.com/docs/remote/containers).
-However, take into consideration that then you are not going to use "bare-metal" Windows.
-
-Consider using [goyek](https://github.com/goyek/goyek)
-for creating cross-platform build pipelines in Go.
-
-### How can I customize the release
-
-Take a look at GoReleaser [docs](https://goreleaser.com/customization/)
-as well as [its repo](https://github.com/goreleaser/goreleaser/)
-how it is dogfooding its functionality.
-You can use it to add deb/rpm/snap packages, Homebrew Tap, Scoop App Manifest etc.
-
-If you are developing a library and you like handcrafted changelog and release notes,
-you are free to remove any usage of GoReleaser.
-
-## Contributing
-
-Feel free to create an issue or propose a pull request.
-
-Follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+Use Go 1.26.5 on Linux. Run `go test -race ./...` for package tests and
+`make integration` for the Docker PID 1 tests. Run
+`go tool goreleaser release --clean --snapshot` to build local Linux amd64
+and arm64 release artifacts.

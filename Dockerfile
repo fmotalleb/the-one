@@ -1,3 +1,4 @@
 FROM scratch
-COPY seed /
-ENTRYPOINT ["/seed"]
+ARG TARGETPLATFORM
+COPY ${TARGETPLATFORM}/the-one /the-one
+ENTRYPOINT ["/the-one"]

@@ -1,0 +1,24 @@
+version: 1
+shutdown_timeout: 1s
+services:
+  parent:
+    command:
+      - /bin/sh
+      - -c
+      - |
+        trap 'echo parent-stopped; exit 0' TERM
+        sh -c 'sleep .1 & echo $! > /tmp/orphan'
+        while true; do sleep 30 & wait; done
+    health_check:
+      type: cmd
+      command: [/bin/sh, -c, "test -s /tmp/orphan"]
+      interval: 20ms
+  child:
+    requires: [parent]
+    command:
+      - /bin/sh
+      - -c
+      - |
+        trap 'echo child-stopped; exit 0' TERM
+        echo child-ready
+        while true; do sleep 30 & wait; done

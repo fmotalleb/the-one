@@ -1,0 +1,5 @@
+version: 1
+shutdown_timeout: 300ms
+services:
+  stubborn:
+    command: [/bin/sh, -c, "trap '' TERM; echo stubborn-ready; exec sleep 30"]

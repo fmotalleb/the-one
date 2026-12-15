@@ -1,0 +1,18 @@
+version: 1
+api:
+  enabled: true
+shutdown_timeout: 5s
+services:
+  prepare:
+    type: one-shot
+    command: [/bin/sh, -c, "echo ready > /usr/share/nginx/html/ready"]
+  web:
+    requires: [prepare]
+    command: [/usr/sbin/nginx, -g, "daemon off;"]
+    restart:
+      count: 3
+    health_check:
+      type: http
+      address: http://127.0.0.1/ready
+      output_matcher: ready
+      interval: 100ms

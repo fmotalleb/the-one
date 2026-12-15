@@ -1,0 +1,25 @@
+version: 1
+shutdown_timeout: 2s
+services:
+  sibling:
+    command:
+      - /bin/sh
+      - -c
+      - |
+        trap 'echo sibling-stopped; exit 0' TERM
+        echo sibling-ready
+        touch /tmp/sibling
+        while true; do sleep 30 & wait; done
+    health_check:
+      type: cmd
+      command: [/bin/sh, -c, "test -f /tmp/sibling"]
+      interval: 20ms
+  prerequisite:
+    requires: [sibling]
+    type: one-shot
+    command: [/bin/sh, -c, "echo attempted; exit 7"]
+    restart: {count: 2, delay: 40ms}
+  blocked:
+    type: one-shot
+    requires: [prerequisite]
+    command: [/bin/sh, -c, "echo dependent-started"]

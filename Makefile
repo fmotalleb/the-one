@@ -79,3 +79,7 @@ test: ## go test
 diff: ## git diff
 	git diff --exit-code
 	RES=$$(git status --porcelain) ; if [ -n "$$RES" ]; then echo $$RES && exit 1 ; fi
+
+.PHONY: integration
+integration: ## build and exercise the packaged init as PID 1
+	bash integration/pid1.sh
