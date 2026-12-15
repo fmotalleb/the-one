@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/fmotalleb/the-one/internal/config"
+	"github.com/fmotalleb/the-one/internal/supervisor"
 )
 
 func main() {
@@ -21,8 +22,19 @@ func main() {
 }
 
 func run(args []string) error {
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	go func() {
+		select {
+		case <-signals:
+			cancel()
+		case <-ctx.Done():
+			return
+		}
+	}()
 	validate := len(args) > 0 && args[0] == "validate"
 	if validate {
 		args = args[1:]
@@ -48,11 +60,12 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if !validate {
-		return fmt.Errorf("supervisor is unavailable")
-	}
-	if _, err = cfg.Prepare(true); err != nil {
+	envs, err := cfg.Prepare(validate)
+	if err != nil {
 		return err
+	}
+	if !validate {
+		return supervisor.New(cfg, envs).Run(ctx, signals)
 	}
 	fmt.Printf("valid configuration (%d active services)\n", len(cfg.Order))
 	return nil
