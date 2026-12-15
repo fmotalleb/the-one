@@ -1,6 +1,6 @@
 module github.com/fmotalleb/the-one
 
-go 1.26.5
+go 1.26.12
 
 tool (
 	github.com/client9/misspell/cmd/misspell

@@ -157,7 +157,7 @@ up to five seconds within the shared deadline.
 
 ## Development
 
-Use Go 1.26.5 on Linux. Run `go test -race ./...` for package tests and
+Use Go 1.26.12 or later on Linux. Run `go test -race ./...` for package tests and
 `make integration` for the Docker PID 1 tests. Run
 `go tool goreleaser release --clean --snapshot` to build local Linux amd64
 and arm64 release artifacts.
